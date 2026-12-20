@@ -1,23 +1,16 @@
 /**
  * content.js — Letterboxd Ratings for JioHotstar
  *
- * Two card types are handled:
+ * JioHotstar cards look like:
+ *   <div data-testid="action" aria-label="Singham Returns,Movie">
+ *     <article> <div data-testid="hs-image"> <img src=".../sources/r1/cms/prod/…-v">
  *
- * ── Type A: Anchor cards ─────────────────────────────────────────────────────
- *   <a href="/in/movies/{slug}/{contentId}">
- *   Found on: search results, "More Like This" rows, some listing pages.
- *   Detection: a[href*="/movies/"] NOT inside a [data-testid="tray-card-default"]
+ * The label gives the title and type ("Movie", "Tv show"…). The year and
+ * language aren't on the card: hook.js reads them from the data JioHotstar's
+ * app downloads and posts them here, keyed by the poster image path.
  *
- * ── Type B: Tray cards ───────────────────────────────────────────────────────
- *   <div data-testid="tray-card-default">
- *     <div data-testid="action" aria-label="Title,Movie">
- *       <article>
- *         <div data-testid="hs-image" style="position:relative"> ← badge target
- *
- *   Found on: carousel rows (home/browse) AND grid collection pages (/browse/...).
- *   This is the SAME React component — covers everything `.swiper-slide` missed.
- *   Movie filter: aria-label must end with ",Movie".
- *   TV shows end with ",Tv show" and are skipped automatically.
+ * Only movies get a badge. The background worker matches title + year (+
+ * language) on TMDB and accepts a Letterboxd page only if it is that film.
  */
 
 // ── Global guard: suppress "Extension context invalidated" errors ──────────
@@ -32,79 +25,69 @@ window.addEventListener("unhandledrejection", (event) => {
   }
 }, { capture: true });
 
-(async () => {
-  const PROCESSED_ANCHOR = "data-lbhs-done";
-  const PROCESSED_TRAY   = "data-lbhs-tc-done";
-  const inFlight = new Map();
+(() => {
+  const KEY_ATTR = "lbhsKey"; // host.dataset.lbhsKey = poster path being shown
+  const CARD_SEL = '[data-testid="action"][aria-label]';
   let dead = false;
 
-  // ── Settings ────────────────────────────────────────────────────────────────
+  // ── Settings ────────────────────────────────────────────────────────────
+
   let settings = {
-    enabled: true,
-    showBadge: true,
+    enabled:       true,
+    showBadge:     true,
     showHoverCard: true,
-    minRating: 0,
+    minRating:     0,
   };
 
-  function loadSettings() {
-    chrome.storage.local.get("lbhs_settings", (result) => {
-      const s = result?.lbhs_settings ?? {};
-      settings.enabled      = s.enabled      ?? true;
-      settings.showBadge    = s.showBadge    ?? true;
-      settings.showHoverCard= s.showHoverCard?? true;
-      settings.minRating    = parseFloat(s.minRating ?? 0);
-      applySettings();
-    });
-  }
-
-  function applySettings() {
-    document.querySelectorAll(".kym-badge[data-rating]").forEach((badge) => {
-      if (!settings.enabled || !settings.showBadge) {
-        badge.style.display = "none";
-      } else {
-        const r = parseFloat(badge.dataset.rating ?? "0");
-        badge.style.display = (settings.minRating > 0 && r < settings.minRating) ? "none" : "";
-      }
-    });
-    // Close any open hover card if hover or extension is disabled
-    if (!settings.enabled || !settings.showHoverCard) {
-      document.querySelector(".kym-hover-card")?.remove();
-    }
-  }
-
-  chrome.storage.onChanged.addListener((changes) => {
-    if (changes["lbhs_settings"]) {
-      const s = changes["lbhs_settings"].newValue ?? {};
-      settings.enabled      = s.enabled      ?? true;
-      settings.showBadge    = s.showBadge    ?? true;
-      settings.showHoverCard= s.showHoverCard?? true;
-      settings.minRating    = parseFloat(s.minRating ?? 0);
-      applySettings();
-    }
+  chrome.storage.local.get("lbhs_settings", (result) => {
+    settings = { ...settings, ...(result?.lbhs_settings ?? {}) };
+    applyAllSettings();
+    scan();
   });
 
-  loadSettings();
+  chrome.storage.onChanged.addListener((changes) => {
+    if (!changes["lbhs_settings"]) return;
+    const wasEnabled = settings.enabled;
+    settings = { ...settings, ...(changes["lbhs_settings"].newValue ?? {}) };
+    applyAllSettings();
+    if (settings.enabled && !wasEnabled) scan();
+  });
 
-  // ── Safe messaging ──────────────────────────────────────────────────────────
+  function badgeVisible(rating) {
+    if (!settings.enabled || !settings.showBadge) return false;
+    return !(settings.minRating > 0 && rating < settings.minRating);
+  }
+
+  function applyAllSettings() {
+    document.querySelectorAll(".kym-badge").forEach((badge) => {
+      badge.style.display = badgeVisible(parseFloat(badge.dataset.rating ?? "0")) ? "" : "none";
+    });
+    if (!settings.enabled || !settings.showHoverCard) removeHoverCard();
+  }
+
+  // ── Messaging ───────────────────────────────────────────────────────────
+
   async function msg(payload) {
     if (dead) return null;
     if (!chrome?.runtime?.id) { dead = true; return null; }
     try {
       return await chrome.runtime.sendMessage(payload);
-    } catch {
-      dead = true;
+    } catch (err) {
+      if (String(err?.message).includes("context invalidated")) dead = true;
       return null;
     }
   }
 
-  // ── Utilities ───────────────────────────────────────────────────────────────
-  const fmt  = (n) => {
+  // ── Utilities ───────────────────────────────────────────────────────────
+
+  const fmtCount = (n) => {
     if (!n || isNaN(n)) return "";
-    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
     if (n >= 1e3) return Math.round(n / 1e3) + "K";
     return String(n);
   };
   const fmtR = (r) => Number(r).toFixed(2);
+  const tierOf = (r) => (r >= 4 ? "green" : r >= 3 ? "orange" : r >= 2 ? "amber" : "red");
   const esc  = (s) => String(s ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -119,340 +102,319 @@ window.addEventListener("unhandledrejection", (event) => {
     return h;
   }
 
-  // ── Hotstar URL helpers (used by Type A) ────────────────────────────────────
-  function contentIdFromHref(href) {
-    if (!href) return null;
-    const m = href.match(/\/movies\/[^/]+\/(\d{6,})/);
-    return m ? m[1] : null;
+  /** "Singham Returns,Movie" → { title: "Singham Returns", type: "Movie" } */
+  function parseLabel(label) {
+    const i = label.lastIndexOf(",");
+    if (i <= 0) return { title: label.trim(), type: null };
+    return { title: label.slice(0, i).trim(), type: label.slice(i + 1).trim() };
   }
 
-  function slugFromHref(href) {
-    if (!href) return null;
-    const m = href.match(/\/movies\/([^/]+)\/\d{6,}/);
-    return m ? m[1] : null;
+  /** ".../upload/f_auto,q_90,w_128/sources/r1/cms/prod/2503/1794569462503-v" → "sources/r1/…-v" */
+  function imagePath(img) {
+    const src = img?.currentSrc || img?.getAttribute("src") || "";
+    return src.match(/(sources\/[^?#\s]+)/)?.[1] ?? null;
   }
 
-  function slugToTitle(slug) {
-    if (!slug) return null;
-    return slug.split("-").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
-  }
+  const isMovie = (type) => /^movie$/i.test(type ?? "");
 
-  // ── Title extraction (for Type A anchor cards) ──────────────────────────────
-  function extractTitleFromAnchor(anchor) {
-    const img = anchor.querySelector("img[alt]");
-    if (img?.alt && img.alt.trim().length > 1 && img.alt.trim().length < 200) return img.alt.trim();
-    const aria = anchor.getAttribute("aria-label");
-    if (aria && aria.trim().length > 1 && aria.trim().length < 200) return aria.trim();
-    for (const sel of ["h1", "h2", "h3", "h4"]) {
-      const txt = anchor.querySelector(sel)?.textContent?.trim();
-      if (txt && txt.length > 1 && txt.length < 200) return txt;
+  // ── Title data from hook.js (poster path → title, year, lang, type) ─────
+
+  const meta = new Map();
+  const metaWaiters = new Map(); // path → [resolve]
+
+  window.addEventListener("message", (e) => {
+    if (e.source !== window || e.data?.source !== "lbhs-hook" || !Array.isArray(e.data.items)) return;
+    for (const it of e.data.items) {
+      if (typeof it?.img !== "string") continue;
+      meta.set(it.img, it);
+      metaWaiters.get(it.img)?.forEach((resolve) => resolve(it));
+      metaWaiters.delete(it.img);
     }
-    for (const sel of [".title", "[class*='title']", "span", "p"]) {
-      const txt = anchor.querySelector(sel)?.textContent?.trim();
-      if (txt && txt.length > 1 && txt.length < 120 && !txt.includes("\n")) return txt;
-    }
-    return slugToTitle(slugFromHref(anchor.getAttribute("href") ?? ""));
+  });
+  window.postMessage({ source: "lbhs-content", type: "replay" }, location.origin);
+
+  /** Resolves with the title's data, or null if it doesn't arrive in time. */
+  function waitForMeta(path, ms) {
+    if (meta.has(path)) return Promise.resolve(meta.get(path));
+    return new Promise((resolve) => {
+      const list = metaWaiters.get(path) ?? [];
+      list.push(resolve);
+      metaWaiters.set(path, list);
+      setTimeout(() => resolve(meta.get(path) ?? null), ms);
+    });
   }
 
-  function extractYearFromContent(el) {
-    // Search INSIDE the element first — landscape cards embed year in their own text
-    if (el.textContent && el.textContent.length < 3000) {
-      const m = el.textContent.match(/\b(19\d{2}|20[012]\d)\b/);
-      if (m) return m[0];
-    }
-    // Walk UP ancestors — for cards without year in their own markup
-    let node = el.parentElement;
-    for (let i = 0; i < 4 && node; i++) {
-      if (node.textContent && node.textContent.length < 1000) {
-        const m = node.textContent.match(/\b(19\d{2}|20[012]\d)\b/);
-        if (m) return m[0];
+  // ── Card discovery ──────────────────────────────────────────────────────
+
+  function describeCard(card) {
+    const host = card.querySelector('[data-testid="hs-image"]');
+    if (!host) return null;
+    const path = imagePath(host.querySelector("img"));
+    if (!path) return null;
+    const { title, type } = parseLabel(card.getAttribute("aria-label") ?? "");
+    return { card, host, path, title, type };
+  }
+
+  function scan() {
+    if (!settings.enabled || dead) return;
+
+    for (const card of document.querySelectorAll(CARD_SEL)) {
+      const info = describeCard(card);
+      if (!info) continue;
+      const { host, path } = info;
+      const current = host.dataset[KEY_ATTR];
+
+      if (current === path && host.dataset.lbhsState === "failed") {
+        if (!retryDue(path)) continue;
+      } else if (current === path) {
+        if (host.dataset.lbhsState === "done" && !host.querySelector(":scope > .kym-badge")) {
+          ratingByPath.get(path)?.then((data) => {
+            if (host.dataset[KEY_ATTR] === path) renderBadge(host, data);
+          });
+        }
+        continue;
       }
-      node = node.parentElement;
+
+      // New card, or a card re-used for another title
+      clearHost(host);
+      host.dataset[KEY_ATTR] = path;
+      host.dataset.lbhsState = "pending";
+      io.observe(host);
     }
-    return null;
+    decoratePreviews();
   }
 
-  // ── Overflow fix ────────────────────────────────────────────────────────────
-  function forceAncestorOverflow(el) {
-    let node = el;
-    for (let i = 0; i < 5 && node && node !== document.body; i++) {
-      const rect = node.getBoundingClientRect();
-      if (rect.width > window.innerWidth * 0.85) break;
-      const cs = window.getComputedStyle(node);
-      if (cs.overflow !== "visible") node.style.setProperty("overflow", "visible", "important");
-      node = node.parentElement;
-    }
+  function clearHost(host) {
+    io.unobserve(host);
+    host.querySelector(":scope > .kym-badge")?.remove();
+    delete host.dataset[KEY_ATTR];
+    delete host.dataset.lbhsState;
   }
 
-  // ── Badge + hover card ──────────────────────────────────────────────────────
-  function injectBadge(target, data) {
-    target.querySelector(".kym-badge")?.remove();
+  // ── Rating lookup ───────────────────────────────────────────────────────
 
-    const pos = window.getComputedStyle(target).position;
-    if (pos === "static") target.style.position = "relative";
+  const ratingByPath = new Map(); // poster path → Promise<data|null|undefined>
+  const failedAt = new Map();
+  const RETRY_AFTER_MS = 60_000;
 
-    forceAncestorOverflow(target);
+  function retryDue(path) {
+    const t = failedAt.get(path);
+    if (t === undefined) return true;
+    if (Date.now() - t < RETRY_AFTER_MS) return false;
+    failedAt.delete(path);
+    ratingByPath.delete(path);
+    return true;
+  }
 
-    const r    = data.rating;
-    const tier = r >= 4 ? "green" : r >= 3 ? "orange" : r >= 2 ? "amber" : "red";
+  // Resolves to the rating data, null (nothing to show), or undefined
+  // (transient failure, retried later)
+  function getRating(info) {
+    if (!ratingByPath.has(info.path)) {
+      const p = lookupRating(info).catch(() => undefined);
+      ratingByPath.set(info.path, p);
+      p.then((data) => { if (data === undefined) failedAt.set(info.path, Date.now()); });
+    }
+    return ratingByPath.get(info.path);
+  }
+
+  async function lookupRating(info) {
+    if (info.type && !isMovie(info.type)) return null; // TV shows, sports…
+
+    const m = await waitForMeta(info.path, 5000);
+    if (m?.type && !isMovie(m.type)) return null;
+    if (!info.type && !m?.type) return null; // can't tell it's a movie
+
+    const title = (m?.title || info.title || "").trim();
+    if (!title) return null;
+    const year = m?.year ?? null;
+    const lang = m?.lang ?? null;
+
+    const cacheKey = `t:${title.toLowerCase()}|${year ?? ""}|${lang ?? ""}`;
+    const cached = await msg({ type: "GET_CACHED", cacheKey });
+    if (cached?.hit) return cached.data;
+    if (dead) return undefined;
+
+    const res = await msg({ type: "GET_RATING", cacheKey, title, year, lang });
+    if (!res?.success) return undefined;
+    return res.data;
+  }
+
+  async function processHost(host) {
+    const card = host.closest(CARD_SEL);
+    const info = card && describeCard(card);
+    if (!info || host.dataset[KEY_ATTR] !== info.path) return;
+
+    host.dataset.lbhsState = "loading";
+    const data = await getRating(info);
+    if (host.dataset[KEY_ATTR] !== info.path) return; // card changed meanwhile
+
+    if (data === undefined) {
+      host.dataset.lbhsState = "failed";
+      setTimeout(scheduleScan, RETRY_AFTER_MS + 1000);
+      return;
+    }
+    host.dataset.lbhsState = "done";
+    renderBadge(host, data);
+  }
+
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      io.unobserve(e.target);
+      if (settings.enabled) processHost(e.target);
+      else { delete e.target.dataset[KEY_ATTR]; delete e.target.dataset.lbhsState; }
+    }
+  }, { rootMargin: "300px 600px" });
+
+  // ── Badge + hover card ──────────────────────────────────────────────────
+
+  function renderBadge(host, data) {
+    host.querySelector(":scope > .kym-badge")?.remove();
+    if (!data || data.rating == null || isNaN(data.rating)) return;
+
+    if (getComputedStyle(host).position === "static") host.style.position = "relative";
 
     const badge = document.createElement("div");
-    badge.className = `kym-badge kym-badge-${tier}`;
-    badge.textContent = fmtR(r);
-    badge.dataset.rating = String(r);
+    badge.className = `kym-badge kym-badge-${tierOf(data.rating)}`;
+    badge.textContent = fmtR(data.rating);
+    badge.dataset.rating = String(data.rating);
+    badge.title = "Letterboxd rating: open on Letterboxd";
+    badge.setAttribute("role", "link");
+    if (!badgeVisible(data.rating)) badge.style.display = "none";
 
-    // Landscape cards → badge at top-left (away from play button)
-    // Portrait cards  → badge at bottom-left (CSS default)
-    if (target.offsetWidth > target.offsetHeight) {
-      badge.style.top    = "6px";
-      badge.style.bottom = "auto";
-    }
+    // The card opens JioHotstar's details on click: keep badge clicks for us
+    badge.addEventListener("pointerdown", (e) => e.stopPropagation());
+    badge.addEventListener("mousedown", (e) => e.stopPropagation());
+    badge.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (data.url) window.open(data.url, "_blank", "noopener,noreferrer");
+    });
 
-    // Respect showBadge and enabled toggles
-    if (!settings.enabled || !settings.showBadge) {
-      badge.style.display = "none";
-    } else if (settings.minRating > 0 && r < settings.minRating) {
-      badge.style.display = "none";
-    }
+    badge.addEventListener("mouseenter", () => showHoverCard(badge, data));
+    badge.addEventListener("mouseleave", scheduleHoverCardRemoval);
 
-    target.appendChild(badge);
+    host.appendChild(badge);
   }
 
-  function injectHoverCard(target, title, data) {
-    const badge = target.querySelector(".kym-badge");
-    if (!badge) return;
+  let hoverCard = null;
+  let hoverTimer = null;
 
-    const count = fmt(data.ratingCount);
-    const year  = data.year ?? "";
-    const r     = data.rating;
-    const tier  = r >= 4 ? "green" : r >= 3 ? "orange" : r >= 2 ? "amber" : "red";
+  function removeHoverCard() {
+    clearTimeout(hoverTimer);
+    hoverCard?.remove();
+    hoverCard = null;
+  }
 
-    badge._kymHoverHTML = `
+  function scheduleHoverCardRemoval() {
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      if (hoverCard && !hoverCard.matches(":hover")) removeHoverCard();
+    }, 200);
+  }
+
+  function showHoverCard(badge, data) {
+    if (!settings.enabled || !settings.showHoverCard) return;
+    removeHoverCard();
+
+    const count = fmtCount(data.ratingCount);
+    const tier  = tierOf(data.rating);
+
+    const hc = document.createElement("div");
+    hc.className = "kym-hover-card";
+    hc.innerHTML = `
       <a class="kym-hc-inner" href="${esc(data.url)}" target="_blank" rel="noopener noreferrer">
         <div class="kym-hc-header">
-          <span class="kym-hc-title">${esc(title)}</span>
-          ${year ? `<span class="kym-hc-year">${esc(year)}</span>` : ""}
+          <span class="kym-hc-title">${esc(data.title ?? "")}</span>
+          ${data.year ? `<span class="kym-hc-year">${esc(data.year)}</span>` : ""}
         </div>
         <div class="kym-hc-stats-row">
-          <div class="kym-hc-stars">${starBar(r)}</div>
-          <span class="kym-hc-score kym-text-${tier}">${fmtR(r)}</span>
+          <div class="kym-hc-stars">${starBar(data.rating)}</div>
+          <span class="kym-hc-score kym-text-${tier}">${fmtR(data.rating)}</span>
           ${count ? `<span class="kym-hc-count">${count} ratings</span>` : ""}
         </div>
         <div class="kym-hc-footer">View on Letterboxd ↗</div>
       </a>`;
+    document.body.appendChild(hc);
+    hoverCard = hc;
 
-    badge.style.pointerEvents = "auto";
-    badge.style.cursor = "pointer";
+    const b = badge.getBoundingClientRect();
+    const r = hc.getBoundingClientRect();
+    const gap = 8;
+    let top = b.top - r.height - gap;
+    if (top < gap) top = b.bottom + gap;
+    const left = Math.min(Math.max(gap, b.left), window.innerWidth - r.width - gap);
+    hc.style.top  = `${top}px`;
+    hc.style.left = `${left}px`;
+    requestAnimationFrame(() => hc.classList.add("kym-hover-card-visible"));
 
-    badge.addEventListener("mouseenter", () => {
-      // Check settings at event-time so toggling off takes effect immediately
-      if (!settings.enabled || !settings.showHoverCard) return;
-      document.querySelector(".kym-hover-card")?.remove();
-      const hc = document.createElement("div");
-      hc.className = "kym-hover-card kym-hover-card-visible";
-      hc.innerHTML = badge._kymHoverHTML;
-      document.body.appendChild(hc);
+    hc.addEventListener("mouseleave", scheduleHoverCardRemoval);
+  }
 
-      const rect = badge.getBoundingClientRect();
-      hc.style.position = "fixed";
-      hc.style.zIndex = "2147483647";
+  // Page scroll only: carousels scroll internally
+  window.addEventListener("scroll", removeHoverCard, { passive: true });
 
-      const hcRect = hc.getBoundingClientRect();
-      let left = rect.left;
-      if (left + hcRect.width > window.innerWidth - 8) left = window.innerWidth - hcRect.width - 8;
-      hc.style.left   = `${Math.max(8, left)}px`;
-      hc.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+  // ── JioHotstar's hover preview ──────────────────────────────────────────
+  // Hovering a card opens a larger preview in a separate layer that covers
+  // the card and its badge: show the same badge on the preview's image.
 
-      hc.addEventListener("mouseenter", () => { hc._hovering = true; });
-      hc.addEventListener("mouseleave", () => {
-        hc._hovering = false;
-        setTimeout(() => { if (!hc._hovering) hc.remove(); }, 150);
+  const PREVIEW_SEL = '[data-testid="tray-card-hover"]';
+  let lastCard = null;
+  document.addEventListener("pointerover", (e) => {
+    const card = e.target instanceof Element && e.target.closest(CARD_SEL);
+    if (card) lastCard = card;
+  }, { passive: true, capture: true });
+
+  const normTitle = (s) => (s ?? "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+
+  function decoratePreviews() {
+    for (const preview of document.querySelectorAll(PREVIEW_SEL)) {
+      // The preview's main picture comes first (a title logo follows)
+      const img = [...preview.querySelectorAll("img[alt]")].find((i) => imagePath(i));
+      const host = img?.parentElement;
+      if (!host) continue;
+      preview.querySelectorAll(".kym-badge").forEach((b) => { if (b.parentElement !== host) b.remove(); });
+
+      // The preview belongs to the card under the pointer; check the title
+      const info = lastCard?.isConnected ? describeCard(lastCard) : null;
+      const match = info && info.host.dataset.lbhsState === "done" &&
+        normTitle(info.title) === normTitle(img.alt) ? info : null;
+      const key = match?.path ?? "";
+      if (host.dataset[KEY_ATTR] === key && (!key || host.querySelector(":scope > .kym-badge"))) continue;
+
+      host.dataset[KEY_ATTR] = key;
+      host.querySelector(":scope > .kym-badge")?.remove();
+      if (!match) continue;
+      ratingByPath.get(match.path)?.then((data) => {
+        if (host.dataset[KEY_ATTR] === key) renderBadge(host, data);
       });
-    });
-
-    badge.addEventListener("mouseleave", () => {
-      setTimeout(() => {
-        const hc = document.querySelector(".kym-hover-card");
-        if (hc && !hc._hovering) hc.remove();
-      }, 250);
-    });
-  }
-
-  // ── Core fetch + inject ─────────────────────────────────────────────────────
-  async function fetchAndInject(badgeTarget, title, year, hsSlug, contentId) {
-    const dedupKey = contentId ?? `${title.toLowerCase()}:${year ?? ""}`;
-
-    if (inFlight.has(dedupKey)) {
-      try {
-        const data = await inFlight.get(dedupKey);
-        if (data) { injectBadge(badgeTarget, data); injectHoverCard(badgeTarget, title, data); }
-      } catch { /* ignore */ }
-      return;
     }
-
-    const promise = msg({ type: "GET_RATING", title, year, hsSlug, contentId, yearFromUrl: false })
-      .then((res) => (res?.success ? res.data : null))
-      .catch(() => null);
-
-    inFlight.set(dedupKey, promise);
-    const data = await promise;
-    setTimeout(() => inFlight.delete(dedupKey), 30_000);
-
-    if (data) { injectBadge(badgeTarget, data); injectHoverCard(badgeTarget, title, data); }
   }
 
-  // ── TYPE A: Anchor cards ────────────────────────────────────────────────────
-  // Search results, "More Like This" rows — have actual <a href="/in/movies/...">
+  // ── Observe the SPA ─────────────────────────────────────────────────────
 
-  function findAnchorCards() {
-    return [...document.querySelectorAll('a[href*="/movies/"]')].filter((a) => {
-      if (a.hasAttribute(PROCESSED_ANCHOR)) return false;
-      const href = a.getAttribute("href") ?? "";
-      if (href.includes("/tv-shows/")) return false;
-      if (!contentIdFromHref(href)) return false;
-      // Skip if inside a tray card — handled by Type B
-      if (a.closest('[data-testid="tray-card-default"]')) return false;
-      const r = a.getBoundingClientRect();
-      if (r.width < 50 || r.height < 70) return false;
-      if (r.width / r.height > 2.5) return false;
-      return true;
-    });
+  let scanTimer = null;
+  function scheduleScan() {
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(scan, 250);
   }
 
-  async function processAnchorCard(anchor) {
-    if (anchor.hasAttribute(PROCESSED_ANCHOR)) return;
-    anchor.setAttribute(PROCESSED_ANCHOR, "true");
-
-    const href      = anchor.getAttribute("href") ?? "";
-    const contentId = contentIdFromHref(href);
-    const hsSlug    = slugFromHref(href);
-    if (!contentId) { anchor.setAttribute(PROCESSED_ANCHOR, "no-id"); return; }
-
-    const title = extractTitleFromAnchor(anchor) ?? slugToTitle(hsSlug);
-    if (!title) { anchor.setAttribute(PROCESSED_ANCHOR, "no-title"); return; }
-
-    const year = extractYearFromContent(anchor);
-    await fetchAndInject(anchor, title, year, hsSlug, contentId);
-  }
-
-  // ── TYPE B: Tray cards ──────────────────────────────────────────────────────
-  // Covers BOTH carousel rows (home/browse) AND grid collection pages (/browse/...).
-  // Same React component, identified by data-testid="tray-card-default".
-  // Title + type extracted from aria-label on data-testid="action" div.
-  // Badge injected into data-testid="hs-image" which already has position:relative.
-
-  function findTrayCards() {
-    return [...document.querySelectorAll('[data-testid="tray-card-default"]')].filter((card) => {
-      if (card.hasAttribute(PROCESSED_TRAY)) return false;
-
-      const ariaLabel = card.querySelector('[data-testid="action"]')?.getAttribute("aria-label") ?? "";
-
-      // Portrait tray card: aria-label="Title,Movie"
-      if (ariaLabel.toLowerCase().endsWith(",movie")) {
-        const r = card.getBoundingClientRect();
-        return r.width >= 50 && r.height >= 50;
+  new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.type === "attributes") { scheduleScan(); return; }
+      for (const n of m.addedNodes) {
+        if (!(n instanceof Element) || !n.classList.contains("kym-badge")) { scheduleScan(); return; }
       }
-
-      // Landscape card: no aria-label, but has <a href*="/movies/"> inside
-      // ("Continue Watching", search carousel, etc.)
-      const anchor = card.querySelector('a[href*="/movies/"]');
-      if (anchor) {
-        const href = anchor.getAttribute("href") ?? "";
-        if (href.includes("/tv-shows/")) return false;
-        const r = card.getBoundingClientRect();
-        return r.width >= 50 && r.height >= 50;
+      for (const n of m.removedNodes) {
+        if (!(n instanceof Element) || !n.classList.contains("kym-badge")) { scheduleScan(); return; }
       }
-
-      return false;
-    });
-  }
-
-  async function processTrayCard(card) {
-    if (card.hasAttribute(PROCESSED_TRAY)) return;
-    card.setAttribute(PROCESSED_TRAY, "true");
-
-    const actionDiv = card.querySelector('[data-testid="action"]');
-    const ariaLabel = actionDiv?.getAttribute("aria-label") ?? "";
-
-    let title, contentId, hsSlug;
-
-    if (ariaLabel.toLowerCase().endsWith(",movie")) {
-      // ── Portrait tray card ──────────────────────────────────────────────────
-      // aria-label="Good Will Hunting,Movie" — title before the comma
-      title     = ariaLabel.replace(/,Movie$/i, "").trim();
-      contentId = null;
-      hsSlug    = null;
-    } else {
-      // ── Landscape card (Continue Watching, search rows, etc.) ───────────────
-      // No aria-label; title from img[alt], contentId + slug from <a href>
-      const anchor = card.querySelector('a[href*="/movies/"]');
-      if (!anchor) { card.setAttribute(PROCESSED_TRAY, "no-anchor"); return; }
-      const href = anchor.getAttribute("href") ?? "";
-      if (href.includes("/tv-shows/")) { card.setAttribute(PROCESSED_TRAY, "tv"); return; }
-
-      contentId = contentIdFromHref(href);
-      hsSlug    = slugFromHref(href);
-
-      // Prefer img[alt] from the main card image (first hs-image), not the hover overlay
-      const mainImg = card.querySelector('[data-testid="hs-image"] img[alt]') ??
-                      card.querySelector('img[alt]');
-      title = mainImg?.alt?.trim() ?? slugToTitle(hsSlug);
     }
+  }).observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["src", "aria-label"], // cards re-used for another title
+  });
 
-    if (!title) { card.setAttribute(PROCESSED_TRAY, "no-title"); return; }
-
-    // Badge target: first hs-image div in the card (not the hover overlay's hs-image)
-    const hsImage     = card.querySelector('[data-testid="hs-image"]');
-    const badgeTarget = hsImage ?? card.querySelector("article") ?? card;
-
-    const year = extractYearFromContent(card);
-    await fetchAndInject(badgeTarget, title, year, hsSlug, contentId);
-  }
-
-  // ── Observers ───────────────────────────────────────────────────────────────
-  const intObsA = new IntersectionObserver(
-    (entries) => entries.filter((e) => e.isIntersecting).map((e) => e.target)
-      .filter((el) => !el.hasAttribute(PROCESSED_ANCHOR)).forEach(processAnchorCard),
-    { rootMargin: "300px 0px", threshold: 0.05 }
-  );
-
-  const intObsB = new IntersectionObserver(
-    (entries) => entries.filter((e) => e.isIntersecting).map((e) => e.target)
-      .filter((el) => !el.hasAttribute(PROCESSED_TRAY)).forEach(processTrayCard),
-    { rootMargin: "300px 0px", threshold: 0.05 }
-  );
-
-  function scan() {
-    if (!settings.enabled) return; // Extension disabled — don't process any cards
-    findAnchorCards().forEach((c) => {
-      const r = c.getBoundingClientRect();
-      (r.top < window.innerHeight + 300 && r.bottom > -300) ? processAnchorCard(c) : intObsA.observe(c);
-    });
-
-    findTrayCards().forEach((c) => {
-      const r = c.getBoundingClientRect();
-      (r.top < window.innerHeight + 300 && r.bottom > -300) ? processTrayCard(c) : intObsB.observe(c);
-    });
-  }
-
-  // MutationObserver: catches SPA navigation, infinite scroll, new tiles
-  let muTimer = null;
-  new MutationObserver(() => {
-    clearTimeout(muTimer);
-    muTimer = setTimeout(scan, 400);
-  }).observe(document.body, { childList: true, subtree: true });
-
-  // Scroll fallback
-  let scrollTimer = null;
-  window.addEventListener("scroll", () => {
-    clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(scan, 300);
-  }, { passive: true });
-
-  // Initial scans — Hotstar is a React SPA
-  setTimeout(scan, 800);
-  setTimeout(scan, 2000);
-  setTimeout(scan, 4000);
-
-  console.log("[LB-HS] Letterboxd Ratings for JioHotstar loaded ✓");
+  scan();
 })();

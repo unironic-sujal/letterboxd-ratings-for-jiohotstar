@@ -1,76 +1,69 @@
 /**
  * background.js — Service Worker (Chrome MV3)
  *
- * Handles all outbound network requests from the content script.
- * Reads cacheDurationDays from user settings to apply the correct TTL.
+ * Handles all Letterboxd/TMDB network requests for the content script.
  *
- * Message protocol:
- *   Request:  { type: "GET_RATING", title: string, year: string|null, hsSlug: string|null, contentId: string, yearFromUrl: boolean }
- *   Response: { success: true, data: RatingResult } | { success: false, error: string }
+ * Messages:
+ *   { type: "GET_CACHED", cacheKey }
+ *     → { hit: boolean, data: RatingResult|null }
+ *   { type: "GET_RATING", cacheKey, title, year, lang }
+ *     → { success: true, data: RatingResult|null } | { success: false, error }
+ *
+ * RatingResult: { rating: number|null, ratingCount, title, year, tmdbId, slug, url }
  */
 
 import { fetchLetterboxdRating } from "./letterboxd.js";
-import { getCached, setCached } from "./cache.js";
+import { getCached, setCached, purgeLegacyCache } from "./cache.js";
 
 const SETTINGS_KEY = "lbhs_settings";
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message.type !== "GET_RATING") return false;
-
-  handleGetRating(message.title, message.year, message.hsSlug, message.contentId, message.yearFromUrl)
-    .then((data) => sendResponse({ success: true, data }))
-    .catch((err) => sendResponse({ success: false, error: err.message }));
-
-  return true; // keep message channel open for async response
+chrome.runtime.onInstalled.addListener(() => {
+  purgeLegacyCache().catch(() => {});
 });
 
-/**
- * Reads the user's saved settings from storage.
- * Falls back to defaults if nothing is saved yet.
- */
-async function getSettings() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(SETTINGS_KEY, (result) => {
-      resolve(result[SETTINGS_KEY] ?? {});
-    });
-  });
-}
-
-/**
- * Fetches Letterboxd rating with user-controlled cache TTL.
- *
- * @param {string}      title
- * @param {string|null} year
- * @param {string|null} hsSlug      — Hotstar URL slug, e.g. "toy-story"
- * @param {string}      contentId   — Hotstar numeric content ID, e.g. "1660010197"
- * @param {boolean}     yearFromUrl — always false for Hotstar (slugs never embed years)
- */
-async function handleGetRating(title, year, hsSlug, contentId, yearFromUrl) {
-  if (!title || title.trim().length < 1) return null;
-
-  // Read user setting — default to 7 days if not set
-  const settings = await getSettings();
-  const cacheDays = settings.cacheDurationDays ?? 7;
-  const cacheTtlMs = cacheDays * 24 * 60 * 60 * 1000;
-
-  // contentId is globally unique on Hotstar — use it as the primary cache key.
-  // This guarantees two different films with the same title never share an entry.
-  const cacheKey = contentId
-    ? `lb:hs:v1:id:${contentId}`
-    : `lb:hs:v1:${title.toLowerCase().trim()}:${year ?? ""}`;
-
-  const cached = await getCached(cacheKey, cacheTtlMs);
-  if (cached !== null) {
-    console.log(`[LB-HS] Cache hit (${cacheDays}d TTL): "${contentId ?? title}"`);
-    return cached;
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "GET_CACHED") {
+    cacheTtlMs()
+      .then((ttl) => getCached(message.cacheKey, ttl))
+      .then(sendResponse, () => sendResponse({ hit: false, data: null }));
+    return true;
   }
 
-  console.log(`[LB-HS] Fetching: "${title}" (slug=${hsSlug}, contentId=${contentId}, year=${year})`);
+  if (message?.type === "GET_RATING") {
+    handleGetRating(message)
+      .then((data) => sendResponse({ success: true, data }))
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
 
-  // Pass hsSlug as the slug parameter to letterboxd.js.
-  // yearFromUrl is always false for Hotstar — TMDB lookup is the primary strategy.
-  const result = await fetchLetterboxdRating(title, year, hsSlug, yearFromUrl);
+  return false;
+});
 
-  await setCached(cacheKey, result);
-  return result;
+async function cacheTtlMs() {
+  const result = await chrome.storage.local.get(SETTINGS_KEY);
+  const days = result[SETTINGS_KEY]?.cacheDurationDays ?? 7;
+  return days * 24 * 60 * 60 * 1000;
+}
+
+// Several tiles for the same film may ask at once: share one lookup
+const inFlight = new Map();
+
+async function handleGetRating(req) {
+  const { cacheKey } = req;
+  if (!cacheKey) throw new Error("missing cacheKey");
+
+  const cached = await getCached(cacheKey, await cacheTtlMs());
+  if (cached.hit) return cached.data;
+
+  if (!inFlight.has(cacheKey)) {
+    const p = (async () => {
+      console.log(`[LB-HS] Fetching "${req.title}" (year=${req.year})`);
+      // Throws on network errors / rate limiting → nothing is cached, retried later
+      const result = await fetchLetterboxdRating(req);
+      await setCached(cacheKey, result);
+      return result;
+    })().finally(() => inFlight.delete(cacheKey));
+    inFlight.set(cacheKey, p);
+  }
+  return inFlight.get(cacheKey);
 }

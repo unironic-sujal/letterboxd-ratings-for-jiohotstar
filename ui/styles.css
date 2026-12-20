@@ -1,11 +1,8 @@
 /* ═══════════════════════════════════════════════════════════════════
-   Letterboxd Ratings for JustWatch — Extension UI Styles
-   Injected into JustWatch pages
-   Design: ultra-minimal, Letterboxd-native colors, premium feel
-   (Same visual language as "Know Your Movie" for Prime Video)
+   Letterboxd Ratings for JioHotstar — Extension UI Styles
+   Injected into JioHotstar pages
+   Design: ultra-minimal, Letterboxd-native colors
    ═══════════════════════════════════════════════════════════════════ */
-
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
 /* ── CSS Custom Properties ───────────────────────────────────────── */
 :root {
@@ -15,7 +12,7 @@
   --kym-bg:         rgba(20, 24, 28, 0.97);
   --kym-text:       #e5e5e5;
   --kym-text-dim:   rgba(255, 255, 255, 0.45);
-  --kym-font:       'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --kym-font:       -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -24,10 +21,16 @@
    ══════════════════════════════════════════════════════════════════ */
 
 .kym-badge {
+  /* Lives inside the card's image box. Bottom-left is the free corner:
+     JioHotstar puts "TOP 10" top-right, a small ad mark top-left and its
+     labels ("NEWLY ADDED") centred at the bottom. */
   position: absolute;
   bottom: 6px;
-  left: 6px;
-  z-index: 99999;
+  inset-inline-start: 6px;
+  /* Just above the poster: JioHotstar's hover preview (z-index 2) must
+     still cover the badges of neighbouring cards. */
+  z-index: 1;
+  box-sizing: border-box;
 
   display: flex;
   align-items: center;
@@ -39,16 +42,36 @@
   border-radius: 5px;
 
   font-family: var(--kym-font);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
+  font-variant-numeric: tabular-nums;
   color: #0a1a0f;
   letter-spacing: -0.2px;
   line-height: 1;
 
-  pointer-events: none;
+  cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
 
-  animation: kym-in 0.2s ease-out both;
+  animation: kym-in 0.2s ease-out backwards;
+  transition: transform 0.12s ease, filter 0.12s ease;
+}
+
+/* Cards with a centred bottom label (12px up, 20px tall): sit above it, so
+   it never covers the badge on narrow cards */
+article:has(> .bottom-3 [data-testid="textTag"]) > [data-testid="hs-image"] > .kym-badge {
+  bottom: 38px;
+}
+
+/* In JioHotstar's hover preview the badge sits on the preview image */
+[data-testid="tray-card-hover"] .kym-badge {
+  bottom: 8px;
+  inset-inline-start: 8px;
+}
+
+.kym-badge:hover {
+  transform: scale(1.08);
+  filter: brightness(1.08);
 }
 
 /* ── Rating color tiers ───────────────────────────────────────── */
@@ -84,7 +107,9 @@
    ══════════════════════════════════════════════════════════════════ */
 
 .kym-hover-card {
+  position: fixed;
   z-index: 2147483647;
+  box-sizing: border-box;
 
   background: #14181c;
   border: 1px solid #2c3440;

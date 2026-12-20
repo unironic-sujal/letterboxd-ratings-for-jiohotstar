@@ -14,13 +14,13 @@ A Chrome extension that overlays **Letterboxd community ratings** on every movie
   - 🟡 **Amber** — 2.0–2.9
   - 🔴 **Red** — below 2.0
 
-- **All page types covered** — Works on home page rows, browse categories, "View All" collection grids, and search results
+- **Movies only** — Rows load as you scroll and every movie gets a badge; TV shows, sports and live channels are skipped
 
-- **Landscape + portrait** — Badges auto-position: top-left on landscape tiles (avoids the play button), bottom-left on portrait posters
+- **Out of the way** — The badge sits in the poster's bottom-left corner, above JioHotstar's "NEWLY ADDED" style labels, and also appears on the preview that opens when you hover a card
 
-- **Hover detail card** — Hover any badge to see title, year, star rating, rating count, and a direct Letterboxd link
+- **Hover detail card** — Hover any badge to see title, year, star rating, rating count, and a direct Letterboxd link. Click the badge to open the film on Letterboxd
 
-- **Smart disambiguation** — Multi-step matching (Hotstar content ID → TMDB ID → Letterboxd search) ensures the right rating even for common titles
+- **Right film, every time** — Titles are matched on TMDB by name, year and language (JioHotstar has many remakes and dubs that share a name), and a Letterboxd page is only accepted if it is that exact TMDB film. No badge is better than a wrong one
 
 - **Min. rating filter** — Slider in the popup to hide badges below a score you set (e.g. only show ≥ 3.5)
 
@@ -49,23 +49,29 @@ A Chrome extension that overlays **Letterboxd community ratings** on every movie
 ## How it works
 
 ```
-JioHotstar page loads
+JioHotstar loads its rows as JSON (on page load and as you scroll)
         ↓
-Content script detects movie tiles (IntersectionObserver + MutationObserver)
+hook.js (runs in the page) reads that JSON as it arrives: for each poster,
+the title, release year, language and whether it is a movie or a show
         ↓
-Two card types handled:
-  • Tray cards  → title from aria-label, type-filtered by ",Movie" suffix
-  • Anchor cards → title + contentId from <a href="/in/movies/{slug}/{id}">
+content.js finds the cards on screen ([data-testid="action"], labelled
+"Title,Movie") and links each one to that data through its poster image
         ↓
-Background worker checks local cache
+Background worker checks the local cache
         ↓ (cache miss)
-Strategy 1: Hotstar contentId → TMDB lookup → letterboxd.com/tmdb/{id}
-Strategy 2: Title + year → TMDB search → letterboxd.com/tmdb/{id}
-Strategy 3: Letterboxd direct slug from title
-Strategy 4: Letterboxd search (popularity-ranked fallback)
+TMDB search: same title + same year (±1 for festival dating), narrowed
+to the language JioHotstar lists → TMDB id
         ↓
-Result cached locally + badge injected on tile
+Letterboxd film pages tried by slug (title, title-year…) and accepted only
+when the page's TMDB id matches
+        ↓
+Result cached locally + badge added to the card
 ```
+
+Letterboxd's `/tmdb/` redirect and search pages are behind a Cloudflare
+check that extensions can't pass, which is why pages are found by slug.
+The TMDB API is called through `api.tmdb.org` first, as some Indian ISPs
+block `api.themoviedb.org`.
 
 ---
 
@@ -76,10 +82,11 @@ letterboxd ratings for JioHotstar/
 ├── manifest.json
 ├── background/
 │   ├── background.js     # Service worker — handles messages, cache TTL
-│   ├── letterboxd.js     # 4-strategy Letterboxd rating fetcher
+│   ├── letterboxd.js     # TMDB match + Letterboxd page lookup
 │   └── cache.js          # chrome.storage.local TTL wrapper
 ├── content/
-│   └── content.js        # Badge injection + hover card + IntersectionObserver
+│   ├── hook.js           # Runs in the page: reads title data JioHotstar downloads
+│   └── content.js        # Finds cards, adds badges + hover card
 ├── ui/
 │   └── styles.css        # Badge + hover card styles
 ├── popup/
@@ -108,7 +115,7 @@ letterboxd ratings for JioHotstar/
 
 ## Privacy
 
-This extension does not collect any personal data. All processing happens locally in your browser. No data is sent to any server other than the public Letterboxd and TMDB APIs to fetch ratings.
+This extension does not collect any personal data. All processing happens locally in your browser. To find a film's year and language it reads the catalogue data JioHotstar's own page downloads; it never reads your account, profile or watch history. Ratings are fetched from letterboxd.com and the TMDB API (api.tmdb.org / api.themoviedb.org); only movie titles and years are sent. See [PRIVACY.md](PRIVACY.md).
 
 ---
 
