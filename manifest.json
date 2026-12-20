@@ -1,19 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Letterboxd Ratings for JioHotstar",
-  "version": "1.0.0",
-  "description": "See Letterboxd ratings on every JioHotstar movie tile. Instant badges, hover details, rating filter — no account needed.",
-  "minimum_chrome_version": "88",
+  "version": "1.1.0",
+  "description": "See Letterboxd ratings on every JioHotstar movie. Color-coded badges, hover details, rating filter — no account needed.",
+  "minimum_chrome_version": "111",
   "icons": {
-    "16":  "icons/icon16.png",
-    "48":  "icons/icon48.png",
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
   "action": {
     "default_popup": "popup/popup.html",
     "default_icon": {
-      "16":  "icons/icon16.png",
-      "48":  "icons/icon48.png",
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
   },
@@ -23,21 +23,35 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.hotstar.com/*"],
-      "js":  ["content/content.js"],
-      "css": ["ui/styles.css"],
+      "matches": [
+        "https://www.hotstar.com/*"
+      ],
+      "js": [
+        "content/hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.hotstar.com/*"
+      ],
+      "js": [
+        "content/content.js"
+      ],
+      "css": [
+        "ui/styles.css"
+      ],
       "run_at": "document_idle"
     }
   ],
   "permissions": [
-    "storage",
-    "scripting",
-    "activeTab",
-    "tabs"
+    "storage"
   ],
   "host_permissions": [
     "https://www.hotstar.com/*",
     "https://letterboxd.com/*",
+    "https://api.tmdb.org/*",
     "https://api.themoviedb.org/*"
   ]
 }
